@@ -2,7 +2,12 @@ import os
 from pathlib import Path
 
 from selenium import webdriver
-from selenium.common import StaleElementReferenceException, TimeoutException, WebDriverException
+from selenium.common import (
+    SessionNotCreatedException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -11,6 +16,10 @@ from auto_aws_sso.constant import project_selenium_dir
 # Older AWS CLI versions use the device-code flow, which ends on an AWS page saying "Request approved".
 # Newer versions (v2.22+) use the PKCE auth-code flow, which redirects to a local callback server
 # started by the CLI (http://127.0.0.1:<port>/oauth/callback) that renders a success page.
+DEFAULT_HEADLESS_TIMEOUT = 30
+VISIBLE_TIMEOUT = 500
+USER_DATA_DIR = Path.home() / project_selenium_dir
+
 SUCCESS_TEXTS = ("request approved", "credentials have been shared successfully")
 LOCAL_CALLBACK_PREFIXES = ("http://127.0.0.1", "http://localhost")
 # Buttons to click through, in the order AWS shows them. The device-code flow shows an "Authorization requested"
@@ -27,8 +36,7 @@ def build_driver(*, headless: bool) -> webdriver.Chrome:
     options = webdriver.ChromeOptions()
     if os.getenv("CHROME_BINARY"):
         options.binary_location = os.getenv("CHROME_BINARY", "")
-    _user_data_dir = Path.home() / project_selenium_dir
-    options.add_argument(f"--user-data-dir={_user_data_dir}")
+    options.add_argument(f"--user-data-dir={USER_DATA_DIR}")
     if headless:
         options.add_argument("--headless=new")
 
@@ -70,11 +78,19 @@ class _ClickThrough:
         return False
 
 
-def authorize_sso(url: str, *, headless: bool) -> bool:
+def authorize_sso(url: str, *, headless: bool, timeout: int = DEFAULT_HEADLESS_TIMEOUT) -> bool:
     """Approve the SSO request in Chrome. Returns True if the login flow completed."""
     print(f"Running in headless - {headless}")
-    driver = build_driver(headless=headless)
-    page_load_timeout = 30 if headless else 500
+    try:
+        driver = build_driver(headless=headless)
+    except SessionNotCreatedException as e:
+        print(f"Could not start Chrome: {e.msg}")
+        print(
+            f"If another Chrome is using `{USER_DATA_DIR}` (e.g. left over from a crash), close it "
+            f"or delete `{USER_DATA_DIR / 'SingletonLock'}` and try again.",
+        )
+        return False
+    page_load_timeout = timeout if headless else max(timeout, VISIBLE_TIMEOUT)
 
     try:
         driver.get(url)

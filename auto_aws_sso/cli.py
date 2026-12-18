@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import hashlib
-import http.client as httplib
 import json
 import logging
 import re
+import shutil
+import socket
 import subprocess
 import sys
-from configparser import ConfigParser, NoOptionError, NoSectionError
+from configparser import ConfigParser
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,17 +18,16 @@ import click
 from dateutil.parser import parse
 from dateutil.tz import UTC, tzlocal
 
-from auto_aws_sso.authorize_sso import authorize_sso
+from auto_aws_sso.authorize_sso import DEFAULT_HEADLESS_TIMEOUT, authorize_sso
 from auto_aws_sso.constant import default_profile
 from auto_aws_sso.exception import AWSConfigNotFoundError, SectionNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mypy_extensions import NamedArg
-
 AWS_CONFIG_PATH = f"{Path.home()}/.aws/config"
 AWS_SSO_CACHE_PATH = f"{Path.home()}/.aws/sso/cache"
+STS_CHECK_TIMEOUT = 60
 logger = logging.getLogger(__name__)
 
 
@@ -41,7 +42,7 @@ def _load_json(path: str) -> dict[str, Any]:
 
 
 def _read_config(path: str) -> ConfigParser:
-    config = ConfigParser()
+    config = ConfigParser(interpolation=None)
     config.read(path)
     return config
 
@@ -50,69 +51,101 @@ def _add_prefix(name: str) -> str:
     return f"profile {name}" if name != "default" else "default"
 
 
-def _get_aws_profile(profile_name: str, session: str) -> dict[str, str]:
+def _get_aws_profile(profile_name: str, session: str | None = None) -> dict[str, str]:
+    """Return the profile's options, merged with its `sso-session` section if it uses one.
+
+    The session comes from `--session` if given, else from the profile's own `sso_session` setting.
+    Legacy profiles that set `sso_start_url` directly need no session.
+    """
     if not Path(AWS_CONFIG_PATH).exists():
         raise AWSConfigNotFoundError
     config = _read_config(AWS_CONFIG_PATH)
-    profile_to_refresh = _add_prefix(profile_name)
+    section = _add_prefix(profile_name)
+    if not config.has_section(section):
+        msg = f"Profile `{profile_name}` not found in `{AWS_CONFIG_PATH}`."
+        raise SectionNotFoundError(msg)
+    profile_opts = dict(config.items(section))
+
+    session = session or profile_opts.get("sso_session")
+    if "sso_start_url" not in profile_opts:
+        if not session:
+            msg = f"Profile `{profile_name}` has no `sso_session` or `sso_start_url`, so it is not an SSO profile."
+            raise SectionNotFoundError(msg)
+        session_section = f"sso-session {session}"
+        if not config.has_section(session_section):
+            msg = f"Session `{session}` not found in `{AWS_CONFIG_PATH}`."
+            raise SectionNotFoundError(msg)
+        session_opts = dict(config.items(session_section))
+        if "sso_start_url" not in session_opts:
+            msg = f"Session `{session}` has no `sso_start_url` in `{AWS_CONFIG_PATH}`."
+            raise SectionNotFoundError(msg)
+        profile_opts = {**session_opts, **profile_opts, "sso_session": session}
+    return profile_opts
+
+
+def _sso_cache_file(profile: dict[str, str]) -> Path:
+    # The CLI names the token cache after the session name, or after the start URL for legacy profiles.
+    key = profile.get("sso_session") or profile["sso_start_url"]
+    return Path(AWS_SSO_CACHE_PATH) / f"{hashlib.sha1(key.encode('utf-8')).hexdigest()}.json"  # noqa: S324
+
+
+def _token_expiry(profile: dict[str, str]) -> datetime | None:
+    cache_file = _sso_cache_file(profile)
+    if not cache_file.is_file():
+        return None
     try:
-        sso_start_url = config.get(profile_to_refresh, "sso_start_url")
-    except (NoSectionError, NoOptionError):
-        try:
-            sso_start_url = config.get(f"sso-session {session}", "sso_start_url")
-        except NoSectionError as e:
-            msg = f"Session `{session}` not found to extract sso_start_url in `{AWS_CONFIG_PATH}`."
-            raise SectionNotFoundError(msg) from e
+        return parse(_load_json(str(cache_file))["expiresAt"]).astimezone(UTC)
+    except (KeyError, ValueError, TypeError):
+        return None
 
+
+def _format_time(value: datetime) -> str:
+    return value.astimezone(tzlocal()).strftime("%Y-%m-%d %I:%M:%S %p %Z")
+
+
+def _credentials_work(profile_name: str) -> bool:
+    """Ask AWS directly. The CLI silently renews an expired access token with the cached refresh token."""
     try:
-        config.set(profile_to_refresh, "sso_start_url", sso_start_url)
-        profile_opts = config.items(profile_to_refresh)
-    except NoSectionError as e:
-        msg = f"Profile `{profile_to_refresh}` not found in `{AWS_CONFIG_PATH}`."
-        raise SectionNotFoundError(msg) from e
-    return dict(profile_opts)
-
-
-def is_sso_expired(profile: dict[str, str]) -> bool:
-    try:
-        cache = hashlib.sha1(profile["sso_session"].encode("utf-8")).hexdigest()  # noqa: S324
-    except KeyError:
-        cache = hashlib.sha1(profile["sso_start_url"].encode("utf-8")).hexdigest()  # noqa: S324
-
-    sso_cache_file = f"{AWS_SSO_CACHE_PATH}/{cache}.json"
-    expired = True
-    try:
-
-        if not Path(sso_cache_file).is_file():
-            print("Current cached SSO login is invalid/missing.")
-        else:
-            data = _load_json(sso_cache_file)
-            now = datetime.now().astimezone(UTC)
-            expires_at = parse(data["expiresAt"]).astimezone(UTC)
-
-            if now < expires_at:
-                expired = False
-
-            print(
-                f"Found credentials valid till {expires_at.astimezone(tzlocal()).strftime('%Y-%m-%d %I:%M:%S %p %Z')}",
-            )
-    except Exception:
-        return expired
-    else:
-        return expired
-
-
-def have_internet() -> bool:
-    conn = httplib.HTTPSConnection("8.8.8.8", timeout=5)
-    try:
-        conn.request("HEAD", "/")
-
-    except Exception:
+        result = subprocess.run(  # noqa: S603
+            ["aws", "sts", "get-caller-identity", "--profile", profile_name],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=STS_CHECK_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
         return False
-    else:
+    return result.returncode == 0
+
+
+def is_sso_expired(profile_name: str, profile: dict[str, str]) -> bool:
+    expires_at = _token_expiry(profile)
+    if expires_at is None:
+        print("Cached SSO login is missing or unreadable.")
         return True
-    finally:
-        conn.close()
+    if datetime.now().astimezone(UTC) < expires_at:
+        print(f"Found credentials valid till {_format_time(expires_at)}")
+        return False
+
+    print(f"Access token expired at {_format_time(expires_at)}, trying a silent refresh.")
+    if _credentials_work(profile_name):
+        renewed = _token_expiry(profile)
+        if renewed and renewed > expires_at:
+            print(f"Refreshed silently, valid till {_format_time(renewed)}")
+        else:
+            print("Credentials still work.")
+        return False
+    return True
+
+
+def can_reach_sso(profile: dict[str, str]) -> bool:
+    """Check that the IAM Identity Center sign-in endpoint is reachable (not just "the internet")."""
+    region = profile.get("sso_region") or profile.get("region") or "us-east-1"
+    try:
+        with socket.create_connection((f"oidc.{region}.amazonaws.com", 443), timeout=5):
+            return True
+    except OSError:
+        return False
 
 
 USER_CODE_PATTERN = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
@@ -154,7 +187,7 @@ def _read_login_url(process: subprocess.Popen[str]) -> str | None:
 
 
 def run_aws_sso_login(
-    callback: Callable[[str, NamedArg(bool, "headless")], bool],
+    callback: Callable[..., bool],
     profile_to_refresh: str,
     *,
     headless: bool,
@@ -171,7 +204,6 @@ def run_aws_sso_login(
             print("Could not find a login URL in `aws sso login` output.")
         else:
             print(f"URL: {url}")
-            # noinspection PyArgumentList
             if not callback(url, headless=headless):
                 process.terminate()
 
@@ -183,19 +215,29 @@ def run_aws_sso_login(
         return process.returncode == 0
 
 
+def login(profile: str, *, headless: bool, fallback: bool, timeout: int) -> bool:
+    callback = partial(authorize_sso, timeout=timeout)
+    if run_aws_sso_login(callback, profile_to_refresh=profile, headless=headless):
+        return True
+    if headless and fallback:
+        print("Headless login did not finish, so opening a visible browser to sign in.")
+        return run_aws_sso_login(callback, profile_to_refresh=profile, headless=False)
+    return False
+
+
 @click.command(context_settings={"show_default": True})
 @click.option(
     "--no-headless",
     "-nh",
     is_flag=True,
     default=False,
-    help="Run in non-headless mode.",
+    help="Show the browser window.",
 )
 @click.option(
     "--profile",
     "-p",
     default=default_profile,
-    help="Profile to use.",
+    help="Profile to log in with (defaults to AWS_DEFAULT_PROFILE or AWS_PROFILE).",
 )
 @click.option(
     "--force",
@@ -207,35 +249,53 @@ def run_aws_sso_login(
 @click.option(
     "--session",
     "-s",
-    required=True,
-    help="Session to use.",
+    default=None,
+    help="sso-session to use. Defaults to the profile's `sso_session`.",
 )
-def cli(no_headless: bool, profile: str, force: bool, session: str) -> None:  # noqa: FBT001
+@click.option(
+    "--fallback/--no-fallback",
+    default=True,
+    help="If a headless login does not finish (e.g. you must sign in again), retry with a visible browser.",
+)
+@click.option(
+    "--timeout",
+    "-t",
+    default=DEFAULT_HEADLESS_TIMEOUT,
+    type=click.IntRange(min=5),
+    help="Seconds to wait for a headless login to finish.",
+)
+def cli(  # noqa: PLR0913, PLR0917
+    no_headless: bool,  # noqa: FBT001
+    profile: str,
+    force: bool,  # noqa: FBT001
+    session: str | None,
+    fallback: bool,  # noqa: FBT001
+    timeout: int,
+) -> None:
     """A tool to automate AWS SSO login."""
+    if shutil.which("aws") is None:
+        print("AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 first.")
+        sys.exit(1)
     try:
         profile_opts = _get_aws_profile(profile, session)
-        if have_internet():
-            if force or is_sso_expired(profile_opts):
-                if force:
-                    print("Forcing Refresh.")
-                else:
-                    print("SSO Expired.")
-                # noinspection PyTypeChecker
-                if run_aws_sso_login(authorize_sso, headless=(not no_headless), profile_to_refresh=profile):
-                    print("SSO login completed.")
-                else:
-                    print("SSO login failed.")
-                    sys.exit(1)
-            else:
-                print("SSO not expired.")
+        if not can_reach_sso(profile_opts):
+            print("Cannot reach AWS IAM Identity Center. Check your internet connection or VPN.")
+            return
+        if not force and not is_sso_expired(profile, profile_opts):
+            print("SSO not expired.")
+            return
+        print("Forcing Refresh." if force else "SSO Expired.")
+        if login(profile, headless=not no_headless, fallback=fallback, timeout=timeout):
+            print("SSO login completed.")
         else:
-            print("Internet not available.")
+            print("SSO login failed.")
+            sys.exit(1)
     except AWSConfigNotFoundError:
         print(f"AWS Config file not found in `{AWS_CONFIG_PATH}`.")
-        sys.exit(-1)
+        sys.exit(1)
     except SectionNotFoundError as e:
         print(e)
-        sys.exit(-1)
+        sys.exit(1)
     except BrokenPipeError:
         logger.warning("Broken pipe error encountered; exiting gracefully.")
         sys.exit(0)
