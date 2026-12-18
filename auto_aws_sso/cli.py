@@ -115,16 +115,42 @@ def have_internet() -> bool:
         conn.close()
 
 
+USER_CODE_PATTERN = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
+
+
+def _is_pkce_url(url: str) -> bool:
+    return "code_challenge=" in url or "response_type=code" in url
+
+
+def _is_classic_device_url(url: str) -> bool:
+    return "/device" in url or "device.sso." in url
+
+
 def _read_login_url(process: subprocess.Popen[str]) -> str | None:
-    """Read `aws sso login` output until it prints the authorization URL."""
+    """Read `aws sso login` output until it prints the URL to open.
+
+    The PKCE flow prints a single authorize URL. The device-code flow prints a URL, then the user code, then a URL
+    that autofills the code, which is the one we want.
+    """
     if process.stdout is None:
         msg = "No stdout available."
         raise ValueError(msg)
+    first_url: str | None = None
+    code_seen = False
     for line in process.stdout:
-        url_match = re.search(r"https://\S+", line)
+        text = line.strip()
+        url_match = re.search(r"https://\S+", text)
         if url_match:
-            return url_match.group(0)
-    return None
+            url = url_match.group(0)
+            if code_seen or _is_pkce_url(url) or "user_code=" in url:
+                return url
+            first_url = first_url or url
+        elif first_url and USER_CODE_PATTERN.match(text):
+            code_seen = True
+            if _is_classic_device_url(first_url):
+                separator = "&" if "?" in first_url else "?"
+                return f"{first_url}{separator}user_code={text}"
+    return first_url
 
 
 def run_aws_sso_login(

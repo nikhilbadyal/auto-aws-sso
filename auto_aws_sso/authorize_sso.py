@@ -2,9 +2,8 @@ import os
 from pathlib import Path
 
 from selenium import webdriver
-from selenium.common import TimeoutException
+from selenium.common import StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as ec
 from selenium.webdriver.support.ui import WebDriverWait
 
 from auto_aws_sso.constant import project_selenium_dir
@@ -12,11 +11,16 @@ from auto_aws_sso.constant import project_selenium_dir
 # Older AWS CLI versions use the device-code flow, which ends on an AWS page saying "Request approved".
 # Newer versions (v2.22+) use the PKCE auth-code flow, which redirects to a local callback server
 # started by the CLI (http://127.0.0.1:<port>/oauth/callback) that renders a success page.
-SUCCESS_TEXTS = ("Request approved", "credentials have been shared successfully")
+SUCCESS_TEXTS = ("request approved", "credentials have been shared successfully")
 LOCAL_CALLBACK_PREFIXES = ("http://127.0.0.1", "http://localhost")
-ALLOW_BUTTON_XPATH = (
-    "//button[@data-testid='allow-access-button' or normalize-space()='Allow access' or normalize-space()='Allow']"
-)
+# Buttons to click through, in the order AWS shows them. The device-code flow shows an "Authorization requested"
+# page ("Confirm and continue") before "Allow access"; either page is skipped when it is not needed.
+BUTTON_XPATHS = {
+    "confirm": "//button[@data-testid='confirm-device-code-button' or normalize-space()='Confirm and continue']",
+    "allow": (
+        "//button[@data-testid='allow-access-button' or normalize-space()='Allow access' or normalize-space()='Allow']"
+    ),
+}
 
 
 def build_driver(*, headless: bool) -> webdriver.Chrome:
@@ -39,10 +43,31 @@ def _login_finished(driver: webdriver.Chrome) -> bool:
     if driver.current_url.startswith(LOCAL_CALLBACK_PREFIXES):
         return True
     try:
-        body = driver.find_element(By.TAG_NAME, "body").text
+        body = driver.find_element(By.TAG_NAME, "body").text.lower()
     except Exception:
         return False
     return any(text in body for text in SUCCESS_TEXTS)
+
+
+class _ClickThrough:
+    """Wait condition that clicks each known button once as it appears, until the login has finished."""
+
+    def __init__(self) -> None:
+        self.clicked: set[str] = set()
+
+    def __call__(self, driver: webdriver.Chrome) -> bool:
+        if _login_finished(driver):
+            return True
+        for name, xpath in BUTTON_XPATHS.items():
+            if name in self.clicked:
+                continue
+            for button in driver.find_elements(By.XPATH, xpath):
+                if button.is_displayed() and button.is_enabled():
+                    print(f"Clicking on the {name} button")
+                    button.click()
+                    self.clicked.add(name)
+                    return False
+        return False
 
 
 def authorize_sso(url: str, *, headless: bool) -> bool:
@@ -53,20 +78,12 @@ def authorize_sso(url: str, *, headless: bool) -> bool:
 
     try:
         driver.get(url)
-        print("Waiting for the page to load")
-
-        # The allow page is skipped when access was already granted, so only wait briefly for it.
-        try:
-            allow_button = WebDriverWait(driver, 10).until(
-                ec.element_to_be_clickable((By.XPATH, ALLOW_BUTTON_XPATH)),
-            )
-            print("Clicking on the allow button")
-            allow_button.click()
-        except TimeoutException:
-            print("Allow button not found, assuming page will load directly")
-
-        print("Waiting for the confirmation page to load")
-        WebDriverWait(driver, page_load_timeout).until(_login_finished)
+        print("Waiting for the SSO approval to complete")
+        WebDriverWait(
+            driver,
+            page_load_timeout,
+            ignored_exceptions=(StaleElementReferenceException, WebDriverException),
+        ).until(_ClickThrough())
         print("Done")
     except TimeoutException:
         print(f"Timed out waiting for SSO approval. Last page: {driver.current_url}")
