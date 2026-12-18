@@ -55,7 +55,8 @@ because your identity provider wants you to sign in again), it retries with a vi
 | `-t`, `--timeout` | 30 | Seconds to wait for a headless login |
 | `--notify` | off | Show a desktop notification if the login fails |
 | `--install-schedule` | | Run every hour in the background for `--profile` (see below) |
-| `--uninstall-schedule` | | Remove the background schedule |
+| `--uninstall-schedule` | | Remove `--profile`'s background schedule |
+| `--list-schedules` | | List profiles with a background schedule |
 
 ### Run it every hour
 
@@ -63,12 +64,13 @@ because your identity provider wants you to sign in again), it retries with a vi
 auto-aws-sso --profile my-profile --install-schedule
 ```
 
-On macOS this installs a launchd agent (`~/Library/LaunchAgents/io.github.nikhilbadyal.auto-aws-sso.plist`) that runs
+On macOS this installs a launchd agent (`~/Library/LaunchAgents/io.github.nikhilbadyal.auto-aws-sso.<profile>.plist`) that runs
 at the top of every hour and, unlike cron, also runs after the Mac wakes if a run was missed while it was asleep.
 Scheduled runs never open a browser window: if you need to sign in again they show a desktop notification instead.
-The log is at `~/.cache/auto-aws-sso/schedule.log`. On other systems it prints a crontab line to add.
+The log is at `~/.cache/auto-aws-sso/schedule-<profile>.log`. On other systems it prints a crontab line to add.
 
-Profiles that share an `sso-session` are all refreshed by one login, so one schedule is enough for them.
+Profiles that share an `sso-session` are all refreshed by one login, so one schedule is enough for them. For
+profiles on different sessions, install a schedule for each one.
 
 Only one run happens at a time: a manual run started during a scheduled one waits for it to finish.
 

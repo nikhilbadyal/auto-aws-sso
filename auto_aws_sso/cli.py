@@ -311,13 +311,20 @@ def _run(  # noqa: PLR0913
     "--install-schedule",
     is_flag=True,
     default=False,
-    help="Run every hour in the background for this profile (macOS launchd; runs on wake if a run was missed).",
+    help="Run every hour in the background for this profile (macOS launchd; runs on wake if a run was missed). "
+    "Repeat with other profiles to schedule several.",
 )
 @click.option(
     "--uninstall-schedule",
     is_flag=True,
     default=False,
-    help="Remove the hourly background schedule.",
+    help="Remove this profile's hourly background schedule.",
+)
+@click.option(
+    "--list-schedules",
+    is_flag=True,
+    default=False,
+    help="List profiles with an installed background schedule.",
 )
 def cli(  # noqa: PLR0913, PLR0917
     no_headless: bool,  # noqa: FBT001
@@ -329,12 +336,17 @@ def cli(  # noqa: PLR0913, PLR0917
     notify_on_failure: bool,  # noqa: FBT001
     install_schedule: bool,  # noqa: FBT001
     uninstall_schedule: bool,  # noqa: FBT001
+    list_schedules: bool,  # noqa: FBT001
 ) -> None:
     """A tool to automate AWS SSO login."""
     if not sys.stdout.isatty():  # scheduled runs write to a log: stamp each run
         print(f"--- {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    if list_schedules:
+        profiles = schedule.installed_profiles()
+        print("\n".join(profiles) if profiles else "No schedules installed.")
+        sys.exit(0)
     if uninstall_schedule:
-        sys.exit(0 if schedule.uninstall() else 1)
+        sys.exit(0 if schedule.uninstall(profile) else 1)
     if shutil.which("aws") is None:
         print("AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 first.")
         sys.exit(1)

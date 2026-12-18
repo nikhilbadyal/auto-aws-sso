@@ -4,5 +4,17 @@
     "config:recommended"
   ],
   "minimumReleaseAge": "2 days",
-  "minimumReleaseAgeBehaviour": "timestamp-required"
+  "minimumReleaseAgeBehaviour": "timestamp-required",
+  "packageRules": [
+    {
+      "description": "Runtime dependencies are published with the package: keep ranges and only widen them for new majors",
+      "matchFileNames": ["requirements.txt"],
+      "rangeStrategy": "widen"
+    },
+    {
+      "description": "Dev tools only affect this repo: keep them pinned",
+      "matchFileNames": ["requirements.dev.txt"],
+      "rangeStrategy": "pin"
+    }
+  ]
 }
