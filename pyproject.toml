@@ -130,7 +130,7 @@ reportMissingTypeStubs = false
 github_url = "https://github.com/nikhilbadyal/auto-aws-sso"
 
 [tool.tbump.version]
-current = "1.0.4"
+current = "1.0.5"
 
 # using tbump
 regex = '''
