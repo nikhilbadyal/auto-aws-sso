@@ -8,7 +8,7 @@ name = "auto-aws-sso"
 dynamic = ["version","dependencies","optional-dependencies"]
 description = "Automate AWS IAM Identity Center (SSO) login for the AWS CLI using headless Chrome."
 readme = {file = "README.md", content-type = "text/markdown"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {file = "LICENSE"}
 authors = [
     { name = "Nikhil Badyal", email = "nikhill773384@gmail.com" },
@@ -23,7 +23,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: Apache Software License",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -58,7 +57,7 @@ only-include = ["auto_aws_sso"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 fix = true
 show-fixes = true
 [tool.ruff.lint]

@@ -13,7 +13,7 @@ Works with both login flows of AWS CLI v2:
 
 - [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) in your `PATH`
 - An SSO profile in `~/.aws/config` (see `aws configure sso`)
-- Python 3.10+
+- Python 3.11+
 - Google Chrome. If it is not installed, Selenium downloads a copy automatically on first run.
 
 ## Install
