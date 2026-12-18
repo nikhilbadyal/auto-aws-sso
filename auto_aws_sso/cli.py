@@ -18,9 +18,12 @@ import click
 from dateutil.parser import parse
 from dateutil.tz import UTC, tzlocal
 
+from auto_aws_sso import schedule
 from auto_aws_sso.authorize_sso import DEFAULT_HEADLESS_TIMEOUT, authorize_sso
 from auto_aws_sso.constant import default_profile
 from auto_aws_sso.exception import AWSConfigNotFoundError, SectionNotFoundError
+from auto_aws_sso.lock import single_instance
+from auto_aws_sso.notify import notify
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,6 +31,8 @@ if TYPE_CHECKING:
 AWS_CONFIG_PATH = f"{Path.home()}/.aws/config"
 AWS_SSO_CACHE_PATH = f"{Path.home()}/.aws/sso/cache"
 STS_CHECK_TIMEOUT = 60
+LOCK_PATH = Path.home() / ".cache" / "auto-aws-sso" / "run.lock"
+LOCK_WAIT_SECONDS = 600
 logger = logging.getLogger(__name__)
 
 
@@ -204,8 +209,13 @@ def run_aws_sso_login(
             print("Could not find a login URL in `aws sso login` output.")
         else:
             print(f"URL: {url}")
-            if not callback(url, headless=headless):
-                process.terminate()
+            approved = False
+            try:
+                approved = callback(url, headless=headless)
+            finally:
+                # Never leave `aws sso login` waiting for a browser that is not coming: it would block forever.
+                if not approved:
+                    process.terminate()
 
         stdout, stderr = process.communicate()
         if stdout.strip():
@@ -223,6 +233,32 @@ def login(profile: str, *, headless: bool, fallback: bool, timeout: int) -> bool
         print("Headless login did not finish, so opening a visible browser to sign in.")
         return run_aws_sso_login(callback, profile_to_refresh=profile, headless=False)
     return False
+
+
+def _run(  # noqa: PLR0913
+    profile: str,
+    profile_opts: dict[str, str],
+    *,
+    force: bool,
+    headless: bool,
+    fallback: bool,
+    timeout: int,
+    notify_on_failure: bool,
+) -> int:
+    if not can_reach_sso(profile_opts):
+        print("Cannot reach AWS IAM Identity Center. Check your internet connection or VPN.")
+        return 0
+    if not force and not is_sso_expired(profile, profile_opts):
+        print("SSO not expired.")
+        return 0
+    print("Forcing Refresh." if force else "SSO Expired.")
+    if login(profile, headless=headless, fallback=fallback, timeout=timeout):
+        print("SSO login completed.")
+        return 0
+    print("SSO login failed.")
+    if notify_on_failure:
+        notify("AWS SSO sign-in needed", f"Run: auto-aws-sso -p {profile} --no-headless")
+    return 1
 
 
 @click.command(context_settings={"show_default": True})
@@ -264,6 +300,25 @@ def login(profile: str, *, headless: bool, fallback: bool, timeout: int) -> bool
     type=click.IntRange(min=5),
     help="Seconds to wait for a headless login to finish.",
 )
+@click.option(
+    "--notify",
+    "notify_on_failure",
+    is_flag=True,
+    default=False,
+    help="Show a desktop notification if the login fails (useful for scheduled runs).",
+)
+@click.option(
+    "--install-schedule",
+    is_flag=True,
+    default=False,
+    help="Run every hour in the background for this profile (macOS launchd; runs on wake if a run was missed).",
+)
+@click.option(
+    "--uninstall-schedule",
+    is_flag=True,
+    default=False,
+    help="Remove the hourly background schedule.",
+)
 def cli(  # noqa: PLR0913, PLR0917
     no_headless: bool,  # noqa: FBT001
     profile: str,
@@ -271,25 +326,36 @@ def cli(  # noqa: PLR0913, PLR0917
     session: str | None,
     fallback: bool,  # noqa: FBT001
     timeout: int,
+    notify_on_failure: bool,  # noqa: FBT001
+    install_schedule: bool,  # noqa: FBT001
+    uninstall_schedule: bool,  # noqa: FBT001
 ) -> None:
     """A tool to automate AWS SSO login."""
+    if not sys.stdout.isatty():  # scheduled runs write to a log: stamp each run
+        print(f"--- {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    if uninstall_schedule:
+        sys.exit(0 if schedule.uninstall() else 1)
     if shutil.which("aws") is None:
         print("AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 first.")
         sys.exit(1)
     try:
         profile_opts = _get_aws_profile(profile, session)
-        if not can_reach_sso(profile_opts):
-            print("Cannot reach AWS IAM Identity Center. Check your internet connection or VPN.")
-            return
-        if not force and not is_sso_expired(profile, profile_opts):
-            print("SSO not expired.")
-            return
-        print("Forcing Refresh." if force else "SSO Expired.")
-        if login(profile, headless=not no_headless, fallback=fallback, timeout=timeout):
-            print("SSO login completed.")
-        else:
-            print("SSO login failed.")
-            sys.exit(1)
+        if install_schedule:
+            sys.exit(0 if schedule.install(profile, timeout) else 1)
+        with single_instance(LOCK_PATH, wait=LOCK_WAIT_SECONDS) as acquired:
+            if not acquired:
+                print("Another auto-aws-sso run is still going. Try again later.")
+                sys.exit(1)
+            code = _run(
+                profile,
+                profile_opts,
+                force=force,
+                headless=not no_headless,
+                fallback=fallback,
+                timeout=timeout,
+                notify_on_failure=notify_on_failure,
+            )
+        sys.exit(code)
     except AWSConfigNotFoundError:
         print(f"AWS Config file not found in `{AWS_CONFIG_PATH}`.")
         sys.exit(1)

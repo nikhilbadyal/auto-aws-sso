@@ -90,6 +90,11 @@ def authorize_sso(url: str, *, headless: bool, timeout: int = DEFAULT_HEADLESS_T
             f"or delete `{USER_DATA_DIR / 'SingletonLock'}` and try again.",
         )
         return False
+    except Exception as e:
+        print(f"Could not start Chrome: {e}")
+        if os.getenv("CHROME_BINARY"):
+            print(f"Check that CHROME_BINARY points to a Chrome executable: {os.getenv('CHROME_BINARY')}")
+        return False
     page_load_timeout = timeout if headless else max(timeout, VISIBLE_TIMEOUT)
 
     try:

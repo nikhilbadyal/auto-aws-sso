@@ -53,6 +53,24 @@ because your identity provider wants you to sign in again), it retries with a vi
 | `-nh`, `--no-headless` | off | Show the browser window |
 | `--fallback` / `--no-fallback` | on | Retry with a visible browser if a headless login does not finish |
 | `-t`, `--timeout` | 30 | Seconds to wait for a headless login |
+| `--notify` | off | Show a desktop notification if the login fails |
+| `--install-schedule` | | Run every hour in the background for `--profile` (see below) |
+| `--uninstall-schedule` | | Remove the background schedule |
+
+### Run it every hour
+
+```
+auto-aws-sso --profile my-profile --install-schedule
+```
+
+On macOS this installs a launchd agent (`~/Library/LaunchAgents/io.github.nikhilbadyal.auto-aws-sso.plist`) that runs
+at the top of every hour and, unlike cron, also runs after the Mac wakes if a run was missed while it was asleep.
+Scheduled runs never open a browser window: if you need to sign in again they show a desktop notification instead.
+The log is at `~/.cache/auto-aws-sso/schedule.log`. On other systems it prints a crontab line to add.
+
+Profiles that share an `sso-session` are all refreshed by one login, so one schedule is enough for them.
+
+Only one run happens at a time: a manual run started during a scheduled one waits for it to finish.
 
 ### Environment variables
 
@@ -67,4 +85,6 @@ because your identity provider wants you to sign in again), it retries with a vi
   (or keep `--fallback` on).
 - **"Could not start Chrome"**: another Chrome is using the profile directory, often left over from a crash. Close it
   or delete `~/.cache/auto-aws-sso/user_data/SingletonLock`.
+- **Notification "AWS SSO sign-in needed"**: the scheduled run could not log in headless. Run the command it shows
+  (with `--no-headless`) once.
 - **"Cannot reach AWS IAM Identity Center"**: check your internet connection or VPN.

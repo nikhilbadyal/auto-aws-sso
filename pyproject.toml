@@ -76,6 +76,20 @@ ignore = [
 
 
 ]
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "ANN401", # Dynamically typed expressions (typing.Any)
+    "ARG001", # Fixtures used only for their setup
+    "D",      # Docstrings
+    "INP001", # Implicit namespace package
+    "PLR2004", # Magic values
+    "S101",   # assert
+    "SLF001", # Private member access (tests exercise internals)
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
 
