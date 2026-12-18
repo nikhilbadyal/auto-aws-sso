@@ -7,11 +7,9 @@ import logging
 import re
 import subprocess
 import sys
-import threading
 from configparser import ConfigParser, NoOptionError, NoSectionError
 from datetime import datetime
 from pathlib import Path
-from threading import Thread
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -117,60 +115,46 @@ def have_internet() -> bool:
         conn.close()
 
 
+def _read_login_url(process: subprocess.Popen[str]) -> str | None:
+    """Read `aws sso login` output until it prints the authorization URL."""
+    if process.stdout is None:
+        msg = "No stdout available."
+        raise ValueError(msg)
+    for line in process.stdout:
+        url_match = re.search(r"https://\S+", line)
+        if url_match:
+            return url_match.group(0)
+    return None
+
+
 def run_aws_sso_login(
-    callback: Callable[[str, NamedArg(bool, "headless")], None],
+    callback: Callable[[str, NamedArg(bool, "headless")], bool],
     profile_to_refresh: str,
     *,
     headless: bool,
-) -> Thread:
-    # Regex patterns to match the URL and the code
-    url_pattern = r"https://[^\s]+"
+) -> bool:
+    print(f"Refreshing {profile_to_refresh}")
+    with subprocess.Popen(  # noqa: S603
+        ["aws", "sso", "login", "--no-browser", "--profile", profile_to_refresh],  # noqa: S607
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        url = _read_login_url(process)
+        if url is None:
+            print("Could not find a login URL in `aws sso login` output.")
+        else:
+            print(f"URL: {url}")
+            # noinspection PyArgumentList
+            if not callback(url, headless=headless):
+                process.terminate()
 
-    # Initialize variables to store the URL and code
-    url = None
-    code = None
-
-    def sso_login() -> None:
-        nonlocal url, code  # Access the outer scope variables
-        print(f"Refreshing {profile_to_refresh}")
-        with subprocess.Popen(  # noqa: S603
-            ["aws", "sso", "login", "--no-browser", "--profile", profile_to_refresh],  # noqa: S607
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        ) as process:
-            while True:
-                if process.stdout is None:
-                    msg = "No stdout available."
-                    raise ValueError(msg)
-                output = process.stdout.readline().strip()
-                if output == "" and process.poll() is not None:
-                    break
-
-                if output and len(output) > 0:
-                    # Match URL and code in the output
-                    url_match = re.search(url_pattern, output)
-
-                    # Update url and code if matches are found
-                    if url_match:
-                        url = url_match.group(0)
-                    print(f"URL: {url}")
-
-                    # If both URL and code are found, invoke the callback and exit the loop
-                    if url:
-                        # noinspection PyArgumentList
-                        callback(url, headless=headless)
-                        break
-
-            # Check for errors in stderr
-            if process.stderr is not None:
-                stderr_output = process.stderr.read().strip()
-                if stderr_output:
-                    print(f"Error: {stderr_output}")
-
-    thread = threading.Thread(target=sso_login, name=f"SSOLogin-{profile_to_refresh}")
-    thread.start()
-    return thread
+        stdout, stderr = process.communicate()
+        if stdout.strip():
+            print(stdout.strip())
+        if stderr.strip():
+            print(f"Error: {stderr.strip()}")
+        return process.returncode == 0
 
 
 @click.command(context_settings={"show_default": True})
@@ -211,9 +195,11 @@ def cli(no_headless: bool, profile: str, force: bool, session: str) -> None:  # 
                 else:
                     print("SSO Expired.")
                 # noinspection PyTypeChecker
-                login_thread = run_aws_sso_login(authorize_sso, headless=(not no_headless), profile_to_refresh=profile)
-                login_thread.join()
-                print("SSO login completed.")
+                if run_aws_sso_login(authorize_sso, headless=(not no_headless), profile_to_refresh=profile):
+                    print("SSO login completed.")
+                else:
+                    print("SSO login failed.")
+                    sys.exit(1)
             else:
                 print("SSO not expired.")
         else:
