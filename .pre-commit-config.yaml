@@ -56,7 +56,7 @@ repos:
         args:
           - '--strict'
           - "--config=pyproject.toml"
-        additional_dependencies: [ types-requests,types-tabulate,click,mypy-boto3-ec2,selenium,typer,types-python-dateutil ]
+        additional_dependencies: [ types-requests,types-tabulate,click,mypy-boto3-ec2,selenium,typer,types-python-dateutil,pytest ]
 
   - repo: https://github.com/jendrikseipp/vulture
     rev: 'v2.16'

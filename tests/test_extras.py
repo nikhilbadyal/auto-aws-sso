@@ -48,8 +48,8 @@ def test_scheduled_run_never_opens_a_window() -> None:
 
 
 def test_macos_notification_escapes_quotes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(notify.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(notify.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr("auto_aws_sso.notify.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("auto_aws_sso.notify.shutil.which", lambda tool: f"/usr/bin/{tool}")
     command = notify.notification_command('Say "hi"', "back\\slash")
     assert command is not None
     assert command[:2] == ["osascript", "-e"]
@@ -58,6 +58,6 @@ def test_macos_notification_escapes_quotes(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_no_notifier_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(notify.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(notify.shutil, "which", lambda _: None)
+    monkeypatch.setattr("auto_aws_sso.notify.platform.system", lambda: "Linux")
+    monkeypatch.setattr("auto_aws_sso.notify.shutil.which", lambda _: None)
     assert notify.notification_command("t", "m") is None

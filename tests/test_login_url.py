@@ -84,7 +84,6 @@ def test_pkce_url_returned_without_reading_further() -> None:
     assert stream.readline() == "this line must not be consumed\n"
 
 
-
 def test_aws_login_is_stopped_when_browser_step_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: an exception in the browser step used to leave `aws sso login` waiting forever."""
     fake_aws = tmp_path / "aws"
